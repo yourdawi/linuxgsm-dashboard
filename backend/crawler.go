@@ -3,8 +3,10 @@ package backend
 import (
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -122,8 +124,8 @@ func (gc *GameCrawler) runSync() {
 	// Create icons directory if missing
 	os.MkdirAll(gc.iconsDir, 0755)
 
-	// 1. Fetch HTML of linuxgsm.com/servers/
-	resp, err := crawlerHTTPClient.Get("https://linuxgsm.com/servers/")
+	// 1. Fetch the server list page
+	resp, err := crawlerHTTPClient.Get(linuxGSMServersURL)
 	if err != nil {
 		gc.mu.Lock()
 		gc.lastError = "Failed to fetch LinuxGSM page: " + err.Error()
@@ -131,6 +133,12 @@ func (gc *GameCrawler) runSync() {
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		gc.mu.Lock()
+		gc.lastError = fmt.Sprintf("Failed to fetch LinuxGSM page: HTTP %d", resp.StatusCode)
+		gc.mu.Unlock()
+		return
+	}
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
 	if err != nil {
@@ -140,116 +148,38 @@ func (gc *GameCrawler) runSync() {
 		return
 	}
 
-	html := string(bodyBytes)
-
-	// 2. Parse anchor cards matching server detail pages
-	// Pattern: <a ... href=".../servers/([a-z0-9\-]+server)/?" ... > (content) </a>
-	anchorRegex := regexp.MustCompile(`<a[^>]*href="[^"]*/servers/([a-z0-9\-]+server)/?"[^>]*>([\s\S]*?)</a>`)
-	matches := anchorRegex.FindAllStringSubmatch(html, -1)
-
-	if len(matches) == 0 {
+	cards := parseServerCards(string(bodyBytes), linuxGSMServersURL)
+	if len(cards) == 0 {
 		gc.mu.Lock()
 		gc.lastError = "No gameserver cards found in HTML. Check page selector."
 		gc.mu.Unlock()
 		return
 	}
 
-	imgRegex := regexp.MustCompile(`src="([^"]+)"`)
-	tagRegex := regexp.MustCompile(`<[^>]*>`)
-
-	var crawledGames []GameCrawlItem
-	seenGames := make(map[string]int) // maps scriptName -> index in crawledGames
-
 	gc.mu.Lock()
-	gc.progress = fmt.Sprintf("Found %d raw HTML elements, scanning for games...", len(matches))
+	gc.progress = fmt.Sprintf("Found %d game servers, caching icons...", len(cards))
 	gc.mu.Unlock()
 
-	for _, match := range matches {
-		scriptName := match[1]
-		innerContent := match[2]
-
-		// Extract Image URL
-		imgSrc := ""
-		imgMatch := imgRegex.FindStringSubmatch(innerContent)
-		if len(imgMatch) > 1 {
-			imgSrc = imgMatch[1]
-		}
-
-		// Clean Game Name
-		cleanName := tagRegex.ReplaceAllString(innerContent, " ")
-		cleanName = strings.Join(strings.Fields(cleanName), " ") // collapse spaces
-
-		if len(cleanName) < 2 {
-			cleanName = ""
-		}
-
-		existingIdx, seen := seenGames[scriptName]
-		if seen {
-			// Deduplication: if we've seen this command, we update it if we found an icon now
-			if imgSrc != "" && crawledGames[existingIdx].Icon == "" {
-				ext := ".png"
-				if strings.Contains(imgSrc, ".jpg") || strings.Contains(imgSrc, ".jpeg") {
-					ext = ".jpg"
-				} else if strings.Contains(imgSrc, ".webp") {
-					ext = ".webp"
-				}
-
-				destPath := filepath.Join(gc.iconsDir, scriptName+ext)
-				if _, statErr := os.Stat(destPath); statErr != nil {
-					gc.downloadFile(imgSrc, destPath)
-				}
-
-				crawledGames[existingIdx].Icon = "/api/games/icon/" + scriptName
-			}
-
-			// Update name if we found a better/longer name
-			if cleanName != "" && len(crawledGames[existingIdx].Name) < len(cleanName) {
-				crawledGames[existingIdx].Name = cleanName
-			}
-			continue
-		}
-
-		// New game entry
-		if cleanName == "" {
-			cleanName = strings.TrimSuffix(scriptName, "server")
-			cleanName = strings.ToUpper(cleanName[0:1]) + cleanName[1:]
-		}
-
-		// Download and cache icon
-		hasIcon := false
-		if imgSrc != "" {
-			ext := ".png"
-			if strings.Contains(imgSrc, ".jpg") || strings.Contains(imgSrc, ".jpeg") {
-				ext = ".jpg"
-			} else if strings.Contains(imgSrc, ".webp") {
-				ext = ".webp"
-			}
-
-			destPath := filepath.Join(gc.iconsDir, scriptName+ext)
-			if _, statErr := os.Stat(destPath); statErr != nil {
-				gc.downloadFile(imgSrc, destPath)
-			}
-			hasIcon = true
-		}
-
+	crawledGames := make([]GameCrawlItem, 0, len(cards))
+	for i, card := range cards {
 		iconPath := ""
-		if hasIcon {
-			iconPath = "/api/games/icon/" + scriptName
+		if card.ImageURL != "" {
+			destPath := filepath.Join(gc.iconsDir, card.Cmd+iconExt(card.ImageURL))
+			if _, statErr := os.Stat(destPath); statErr != nil {
+				gc.downloadFile(card.ImageURL, destPath)
+			}
+			iconPath = "/api/games/icon/" + card.Cmd
 		}
-
-		gameID := strings.TrimSuffix(scriptName, "server")
 
 		crawledGames = append(crawledGames, GameCrawlItem{
-			ID:   gameID,
-			Name: cleanName,
-			Cmd:  scriptName,
+			ID:   strings.TrimSuffix(card.Cmd, "server"),
+			Name: card.Name,
+			Cmd:  card.Cmd,
 			Icon: iconPath,
 		})
 
-		seenGames[scriptName] = len(crawledGames) - 1
-
 		gc.mu.Lock()
-		gc.progress = fmt.Sprintf("Processing games (%d discovered so far)...", len(crawledGames))
+		gc.progress = fmt.Sprintf("Processing games (%d of %d)...", i+1, len(cards))
 		gc.mu.Unlock()
 	}
 
@@ -289,3 +219,115 @@ func (gc *GameCrawler) downloadFile(url string, destPath string) error {
 
 // crawlerHTTPClient bounds every request made by the crawler.
 var crawlerHTTPClient = &http.Client{Timeout: 30 * time.Second}
+
+const linuxGSMServersURL = "https://linuxgsm.com/servers/"
+
+// serverCard is one game server found on the LinuxGSM server list page.
+type serverCard struct {
+	Cmd      string
+	Name     string
+	ImageURL string // absolute URL, empty if the card has no image
+}
+
+var (
+	anchorRegex    = regexp.MustCompile(`(?is)<a\b([^>]*)>(.*?)</a>`)
+	imgRegex       = regexp.MustCompile(`(?is)<img\b([^>]*)>`)
+	cardTitleRegex = regexp.MustCompile(`(?is)<[a-z0-9]+\b[^>]*\bclass\s*=\s*["']?[^"'>]*\bcard-title\b[^>]*>(.*?)</`)
+	codeRegex      = regexp.MustCompile(`(?is)<code\b[^>]*>.*?</code>`)
+	tagRegex       = regexp.MustCompile(`<[^>]*>`)
+	serverPathRe   = regexp.MustCompile(`/servers/([a-z0-9\-]+server)/?(?:[?#].*)?$`)
+)
+
+// attrValue reads an HTML attribute from the inside of a tag. It accepts
+// double-quoted, single-quoted and unquoted values, since minified pages
+// (the current Hugo build of linuxgsm.com) drop the quotes.
+func attrValue(attrs, name string) string {
+	re := regexp.MustCompile(`(?is)(?:^|\s)` + regexp.QuoteMeta(name) + `\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))`)
+	m := re.FindStringSubmatch(attrs)
+	if m == nil {
+		return ""
+	}
+	for _, v := range m[1:] {
+		if v != "" {
+			return html.UnescapeString(v)
+		}
+	}
+	return ""
+}
+
+// parseServerCards extracts the game servers from the server list HTML.
+// Links are matched by their /servers/<cmd>server/ target, so the parser
+// does not depend on class names; those only refine the name.
+func parseServerCards(page, baseURL string) []serverCard {
+	base, _ := url.Parse(baseURL)
+	var cards []serverCard
+	seen := make(map[string]int)
+
+	for _, m := range anchorRegex.FindAllStringSubmatch(page, -1) {
+		href := attrValue(m[1], "href")
+		pm := serverPathRe.FindStringSubmatch(href)
+		if pm == nil {
+			continue
+		}
+		cmd := pm[1]
+		inner := m[2]
+
+		imgURL := ""
+		if im := imgRegex.FindStringSubmatch(inner); im != nil {
+			if src := attrValue(im[1], "src"); src != "" {
+				if ref, err := url.Parse(src); err == nil && base != nil {
+					imgURL = base.ResolveReference(ref).String()
+				}
+			}
+		}
+
+		name := ""
+		if tm := cardTitleRegex.FindStringSubmatch(inner); tm != nil {
+			name = cleanText(tm[1])
+		}
+		if name == "" {
+			// No title element: use the link text without the script name.
+			name = cleanText(codeRegex.ReplaceAllString(inner, " "))
+		}
+
+		if idx, ok := seen[cmd]; ok {
+			if cards[idx].ImageURL == "" {
+				cards[idx].ImageURL = imgURL
+			}
+			if len(name) > len(cards[idx].Name) {
+				cards[idx].Name = name
+			}
+			continue
+		}
+		seen[cmd] = len(cards)
+		cards = append(cards, serverCard{Cmd: cmd, Name: name, ImageURL: imgURL})
+	}
+
+	for i := range cards {
+		if len(cards[i].Name) < 2 {
+			n := strings.TrimSuffix(cards[i].Cmd, "server")
+			cards[i].Name = strings.ToUpper(n[:1]) + n[1:]
+		}
+	}
+	return cards
+}
+
+func cleanText(s string) string {
+	s = tagRegex.ReplaceAllString(s, " ")
+	s = html.UnescapeString(s)
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func iconExt(imgURL string) string {
+	p := strings.ToLower(imgURL)
+	if u, err := url.Parse(imgURL); err == nil {
+		p = strings.ToLower(u.Path)
+	}
+	switch {
+	case strings.HasSuffix(p, ".jpg"), strings.HasSuffix(p, ".jpeg"):
+		return ".jpg"
+	case strings.HasSuffix(p, ".webp"):
+		return ".webp"
+	}
+	return ".png"
+}
